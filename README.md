@@ -122,6 +122,27 @@ Advanced parameters:
 - `rules`: Available on generic ask/continue calls. Prefer `grok_code_review` for second-opinion
   code review because it already uses the tuned offline-review prompt.
 
+## Background tasks
+
+Long runs can be started without blocking one MCP call until they end:
+
+- `grok_start(prompt, workspace?, timeout_s?, model?, session_id?, resume?, max_turns?, reasoning_effort?, rules?, permission_mode?)`
+  Starts a daemon worker running grok with `--output-format streaming-json` and returns
+  `{"task_id", "session_id", "state"}` immediately. `timeout_s` defaults to 1800 seconds and
+  must not exceed 3600. When `resume` is given, `--resume` is sent and no `--session-id`.
+- `grok_status(task_id, wait_s?) -> {"task_id", "state", "session_id", "elapsed_s", "tool_calls", "last_tool", "text_tail", "stop_reason", "usage"}`
+  Polls a task; `wait_s` (capped at 60) waits for a queued or running task to finish.
+- `grok_result(task_id, raw_output?)` returns the finished task's text (or, with
+  `raw_output=true`, a debug payload with `text`, `stop_reason`, `session_id`, `usage`,
+  `end`, `stderr_tail`, `tool_calls`). An early stop is prefixed with an `[INCOMPLETE ...]`
+  banner.
+- `grok_cancel(task_id)` cancels a queued or running task, kills the WSL process, and also
+  signals the Linux-side grok by session id (killing `wsl.exe` alone can leave grok running),
+  then returns the same status dict as `grok_status`.
+
+Up to `MAX_CONCURRENT_GROK` tasks run at once; the rest wait for a slot. Prompt files are
+removed when a task finishes, on success and on failure.
+
 Set `XAI_MCP_DEBUG=true` only when diagnosing bridge startup or CLI invocation issues.
 
 See [CLAUDE_CODE_USAGE.md](CLAUDE_CODE_USAGE.md) for the recommended Claude Code workflow.

@@ -18,6 +18,7 @@ not a security boundary.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import json
 import logging
 import os
@@ -25,6 +26,8 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -50,8 +53,42 @@ DEFAULT_TIMEOUT_S = 300
 # A caller who genuinely needs more passes a larger max_turns.
 DEFAULT_MAX_TURNS = 50
 DEFAULT_MODEL = "grok-4.6"
-MAX_TIMEOUT_S = 600
+MAX_TIMEOUT_S = 1800
+# Background tasks: 30-minute default, hard cap one hour.
+TASK_MAX_TIMEOUT_S = 3600
+TASK_DEFAULT_TIMEOUT_S = 1800
 ENV_GROK_CLI_PATH = "GROK_CLI_PATH"
+# Background-task registry: at most _MAX_FINISHED_TASKS finished tasks are kept;
+# the oldest finished ones are dropped so memory stays bounded.
+_MAX_FINISHED_TASKS = 50
+_FINISHED_STATES = frozenset({"done", "failed", "cancelled", "timeout"})
+
+_GROK_TASKS: dict[str, _GrokTask] = {}
+_GROK_TASKS_LOCK = threading.Lock()
+
+
+@dataclass
+class _GrokTask:
+    """One background grok run plus everything that run produced."""
+
+    task_id: str
+    session_id: str
+    state: str = "queued"
+    started_at: float = field(default_factory=time.monotonic)
+    finished_at: Optional[float] = None
+    timeout_s: int = 0
+    proc: Optional[subprocess.Popen] = field(default=None, repr=False)
+    text_chunks: list[str] = field(default_factory=list)
+    tool_calls: int = 0
+    last_tool: Optional[str] = None
+    stop_reason: Optional[Any] = None
+    usage: Optional[dict[str, Any]] = None
+    end_event: Optional[dict[str, Any]] = None
+    stderr_tail: str = ""
+    error: Optional[str] = None
+    _cond: threading.Condition = field(
+        default_factory=threading.Condition, repr=False, compare=False
+    )
 # Windows Smart App Control refuses to run the unsigned grok.exe, so the CLI can
 # only be reached through a WSL distribution. Setting GROK_WSL_DISTRO to the
 # distro name routes every invocation through `wsl.exe -d <distro> --`, and
@@ -132,6 +169,14 @@ def _coerce_timeout(timeout_s: int) -> int:
         raise ValueError("timeout_s must be at least 1")
     if timeout_s > MAX_TIMEOUT_S:
         raise ValueError(f"timeout_s must not exceed {MAX_TIMEOUT_S}")
+    return timeout_s
+
+
+def _coerce_task_timeout(timeout_s: int) -> int:
+    if timeout_s < 1:
+        raise ValueError("timeout_s must be at least 1")
+    if timeout_s > TASK_MAX_TIMEOUT_S:
+        raise ValueError(f"timeout_s must not exceed {TASK_MAX_TIMEOUT_S}")
     return timeout_s
 
 
@@ -311,10 +356,9 @@ def _extract_text_from_json(data: dict[str, Any]) -> str:
     return ""
 
 
-def _run_grok(
+def _build_grok_args(
     prompt: str,
     workspace: str,
-    timeout_s: int,
     *,
     model: Optional[str] = None,
     session_id: Optional[str] = None,
@@ -327,14 +371,14 @@ def _run_grok(
     permission_mode: Optional[str] = None,
     check: bool = False,
     output_format: str = "json",
-) -> dict[str, Any]:
+) -> tuple[list[str], str]:
+    """Build the grok CLI argv for one run plus a temp `--prompt-file`.
+
+    Returns ``(args, prompt_file_path)``; the caller deletes the prompt file
+    when the run is over, on success and on failure.
+    """
     if not prompt.strip():
         raise ValueError("prompt must not be empty")
-    timeout_s = _coerce_timeout(timeout_s)
-    if max_turns is None:
-        max_turns = DEFAULT_MAX_TURNS
-    if max_turns is not None and max_turns < 1:
-        raise ValueError("max_turns must be at least 1")
     effective_permission_mode = _normalize_permission_mode(permission_mode)
 
     # Tell Grok as well as the gate. The gate is what stops a write; saying so
@@ -355,7 +399,6 @@ def _run_grok(
         output_format,
         "--no-alt-screen",
     ]
-    prompt_file: Optional[str] = None
     with tempfile.NamedTemporaryFile(
         "w", encoding="utf-8", suffix=".md", prefix="xai-mcp-prompt-", delete=False
     ) as tmp:
@@ -382,6 +425,49 @@ def _run_grok(
         args.extend(["--permission-mode", effective_permission_mode])
     if check:
         args.append("--check")
+    return args, prompt_file
+
+
+def _run_grok(
+    prompt: str,
+    workspace: str,
+    timeout_s: int,
+    *,
+    model: Optional[str] = None,
+    session_id: Optional[str] = None,
+    resume: Optional[str] = None,
+    continue_session: bool = False,
+    max_turns: Optional[int] = None,
+    reasoning_effort: Optional[str] = None,
+    rules: Optional[str] = None,
+    disable_web_search: bool = False,
+    permission_mode: Optional[str] = None,
+    check: bool = False,
+    output_format: str = "json",
+) -> dict[str, Any]:
+    if not prompt.strip():
+        raise ValueError("prompt must not be empty")
+    timeout_s = _coerce_timeout(timeout_s)
+    if max_turns is None:
+        max_turns = DEFAULT_MAX_TURNS
+    if max_turns is not None and max_turns < 1:
+        raise ValueError("max_turns must be at least 1")
+    args, prompt_file = _build_grok_args(
+        prompt,
+        workspace,
+        model=model,
+        session_id=session_id,
+        resume=resume,
+        continue_session=continue_session,
+        max_turns=max_turns,
+        reasoning_effort=reasoning_effort,
+        rules=rules,
+        disable_web_search=disable_web_search,
+        permission_mode=permission_mode,
+        check=check,
+        output_format=output_format,
+    )
+    effective_permission_mode = _normalize_permission_mode(permission_mode)
 
     try:
         with _GROK_SLOTS:
@@ -497,10 +583,359 @@ def _incomplete_banner(stop_reason: Any, data: dict[str, Any]) -> str:
     )
 
 
+def _fail(task: _GrokTask, message: str) -> None:
+    with task._cond:
+        task.state = "failed"
+        task.error = message
+        task.finished_at = time.monotonic()
+        task._cond.notify_all()
+
+
+def _apply_event(task: _GrokTask, event: dict[str, Any]) -> None:
+    with task._cond:
+        kind = event.get("type")
+        if kind == "text":
+            data = event.get("data")
+            if isinstance(data, str):
+                task.text_chunks.append(data)
+        elif kind == "tool_call":
+            task.tool_calls += 1
+            title = event.get("title")
+            if not isinstance(title, str):
+                title = event.get("toolName")
+            if isinstance(title, str):
+                task.last_tool = title
+        elif kind == "end":
+            task.stop_reason = event.get("stopReason")
+            usage = event.get("usage")
+            if isinstance(usage, dict):
+                task.usage = usage
+            session_id = event.get("sessionId")
+            if isinstance(session_id, str) and session_id:
+                task.session_id = session_id
+            task.end_event = event
+
+
+def _drain_stderr(task: _GrokTask, proc: subprocess.Popen) -> None:
+    """Keep the last 4000 chars of stderr so failures stay diagnosable."""
+    assert proc.stderr is not None
+    for line in proc.stderr:
+        with task._cond:
+            task.stderr_tail = (task.stderr_tail + line)[-4000:]
+
+
+def _grok_timeout(task: _GrokTask, proc: subprocess.Popen) -> None:
+    with task._cond:
+        if task.state in _FINISHED_STATES:
+            return
+        task.state = "timeout"
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def _retire_finished_tasks() -> None:
+    with _GROK_TASKS_LOCK:
+        finished = [
+            (t.finished_at or 0.0, tid)
+            for tid, t in _GROK_TASKS.items()
+            if t.state in _FINISHED_STATES
+        ]
+        finished.sort(key=lambda item: item[0])
+        excess = len(finished) - _MAX_FINISHED_TASKS
+        for _, tid in finished[:excess]:
+            _GROK_TASKS.pop(tid, None)
+
+
+def _finish_task(task: _GrokTask, proc: Optional[subprocess.Popen], rc: Optional[int]) -> None:
+    with task._cond:
+        if task.state in ("cancelled", "timeout"):
+            pass
+        elif rc is not None and rc != 0:
+            task.state = "failed"
+            task.error = f"grok exited {rc}\nstderr: {task.stderr_tail[-2000:]}"
+        elif task.state not in _FINISHED_STATES:
+            task.state = "done"
+        task.finished_at = time.monotonic()
+        task._cond.notify_all()
+    _retire_finished_tasks()
+
+
+def _grok_worker(
+    task: _GrokTask,
+    args: list[str],
+    prompt_file: str,
+    workspace: str,
+    timeout_s: int,
+) -> None:
+    """Run one background grok invocation and park its outcome on `task`."""
+    proc: Optional[subprocess.Popen] = None
+    rc: Optional[int] = None
+    try:
+        with _GROK_SLOTS:
+            with task._cond:
+                if task.state == "cancelled":
+                    task.finished_at = time.monotonic()
+                    task._cond.notify_all()
+                    return
+                task.state = "running"
+            try:
+                proc = subprocess.Popen(
+                    args,
+                    cwd=workspace,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+            except FileNotFoundError as exc:
+                _fail(task, "wsl.exe not found; install WSL2")
+                return
+            except OSError as exc:
+                _fail(task, f"failed to run grok: {exc}")
+                return
+            with task._cond:
+                task.proc = proc
+            stderr_thread = threading.Thread(
+                target=_drain_stderr, args=(task, proc), daemon=True
+            )
+            stderr_thread.start()
+            timer = threading.Timer(timeout_s, _grok_timeout, args=[task, proc])
+            timer.start()
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(event, dict):
+                        _apply_event(task, event)
+            finally:
+                timer.cancel()
+            rc = proc.wait()
+    except Exception as exc:  # noqa: BLE001 - any worker failure marks the task failed
+        _fail(task, str(exc))
+    finally:
+        _finish_task(task, proc, rc)
+        try:
+            os.unlink(prompt_file)
+        except OSError:
+            log.debug("failed to remove prompt file: %s", prompt_file)
+
+
 def _result_payload(result: dict[str, Any], raw_output: bool) -> str | dict[str, Any]:
     if raw_output:
         return result
     return str(result["text"])
+
+
+def _task_status_dict(task: _GrokTask) -> dict[str, Any]:
+    with task._cond:
+        text = "".join(task.text_chunks)
+        return {
+            "task_id": task.task_id,
+            "state": task.state,
+            "session_id": task.session_id,
+            "elapsed_s": round(time.monotonic() - task.started_at, 3),
+            "tool_calls": task.tool_calls,
+            "last_tool": task.last_tool,
+            "text_tail": text[-600:],
+            "stop_reason": task.stop_reason,
+            "usage": task.usage,
+        }
+
+
+@mcp.tool()
+def grok_start(
+    prompt: str,
+    workspace: Optional[str] = None,
+    timeout_s: int = TASK_DEFAULT_TIMEOUT_S,
+    model: Optional[str] = DEFAULT_MODEL,
+    session_id: Optional[str] = None,
+    resume: Optional[str] = None,
+    max_turns: Optional[int] = None,
+    reasoning_effort: Optional[str] = None,
+    rules: Optional[str] = None,
+    permission_mode: Optional[str] = None,
+) -> dict[str, Any]:
+    """Start a long Grok run in the background and return immediately.
+
+    Events stream as `streaming-json` on stdout; poll with `grok_status`,
+    collect with `grok_result`, or stop with `grok_cancel`.
+
+    Args:
+        prompt: The question or task for Grok.
+        workspace: Working directory for Grok. Defaults to this server's cwd.
+        timeout_s: Maximum seconds to wait. Default 1800, capped at 3600.
+        model: Optional Grok model id passed to `--model`.
+        session_id: Optional UUID for a new named headless session; unused when
+            `resume` is given.
+        resume: Optional Grok session id to resume; then no `--session-id` is sent.
+        max_turns: Optional limit for agent turns.
+        reasoning_effort: Optional reasoning effort string passed through.
+        rules: Optional run-scoped rules appended to Grok's system prompt.
+        permission_mode: 'acceptEdits', 'auto' or 'readOnly'; omit for the CLI default.
+    """
+    ws = _normalize_workspace(workspace)
+    timeout_s = _coerce_task_timeout(timeout_s)
+    # Same turn ceiling as the blocking tools, so a stuck loop cannot run all hour.
+    if max_turns is None:
+        max_turns = DEFAULT_MAX_TURNS
+    if max_turns < 1:
+        raise ValueError("max_turns must be at least 1")
+    if resume:
+        resume_id = resume.strip() if isinstance(resume, str) else resume
+        session_arg = None
+        resume_arg = resume_id
+        effective_session = resume_id
+    else:
+        # grok's --session-id takes a UUID in its dashed form.
+        session_arg = session_id or str(uuid.uuid4())
+        resume_arg = None
+        effective_session = session_arg
+    args, prompt_file = _build_grok_args(
+        prompt,
+        ws,
+        model=model,
+        session_id=session_arg,
+        resume=resume_arg,
+        max_turns=max_turns,
+        reasoning_effort=reasoning_effort,
+        rules=rules,
+        permission_mode=permission_mode,
+        output_format="streaming-json",
+    )
+    task = _GrokTask(
+        task_id=uuid.uuid4().hex,
+        session_id=effective_session,
+        timeout_s=timeout_s,
+    )
+    with _GROK_TASKS_LOCK:
+        _GROK_TASKS[task.task_id] = task
+    thread = threading.Thread(
+        target=_grok_worker,
+        args=(task, args, prompt_file, ws, timeout_s),
+        daemon=True,
+    )
+    thread.start()
+    return {"task_id": task.task_id, "session_id": effective_session, "state": "queued"}
+
+
+@mcp.tool()
+def grok_status(task_id: str, wait_s: int = 0) -> dict[str, Any]:
+    """Poll a background Grok task until it finishes or `wait_s` elapses.
+
+    Args:
+        task_id: Id returned by `grok_start`.
+        wait_s: Seconds to wait for a queued or running task; capped at 60.
+    """
+    with _GROK_TASKS_LOCK:
+        task = _GROK_TASKS.get(task_id)
+    if task is None:
+        raise ValueError(f"unknown task: {task_id}")
+    wait_s = min(max(int(wait_s), 0), 60)
+    with task._cond:
+        if task.state in ("queued", "running") and wait_s:
+            task._cond.wait(timeout=wait_s)
+    return _task_status_dict(task)
+
+
+@mcp.tool()
+def grok_result(task_id: str, raw_output: bool = False) -> str | dict[str, Any]:
+    """Collect a finished background Grok task's result.
+
+    Args:
+        task_id: Id returned by `grok_start`.
+        raw_output: Return a debug payload instead of just the text.
+    """
+    with _GROK_TASKS_LOCK:
+        task = _GROK_TASKS.get(task_id)
+    if task is None:
+        raise ValueError(f"unknown task: {task_id}")
+    with task._cond:
+        state = task.state
+    if state in ("queued", "running"):
+        raise RuntimeError(f"task {task_id} is still running")
+    if state == "cancelled":
+        raise RuntimeError(f"task {task_id} was cancelled")
+    if state in ("failed", "timeout"):
+        with task._cond:
+            error = task.error or f"grok task {task_id} ended as {state}"
+            text_tail = "".join(task.text_chunks)[-600:]
+        if state == "timeout":
+            raise RuntimeError(
+                f"task {task_id} timed out after {task.timeout_s}s: {error}\n"
+                f"last output: {text_tail}"
+            )
+        raise RuntimeError(f"task {task_id} failed: {error}")
+    with task._cond:
+        text = "".join(task.text_chunks).strip()
+        stop_reason = task.stop_reason
+        end_event = task.end_event
+        session_id = task.session_id
+        usage = task.usage
+        stderr_tail = task.stderr_tail
+        tool_calls = task.tool_calls
+    if stop_reason is not None and stop_reason != _STOP_REASON_COMPLETE:
+        text = _incomplete_banner(stop_reason, end_event or {}) + text
+    if raw_output:
+        return {
+            "text": text,
+            "stop_reason": stop_reason,
+            "session_id": session_id,
+            "usage": usage,
+            "end": end_event,
+            "stderr_tail": stderr_tail,
+            "tool_calls": tool_calls,
+        }
+    return text
+
+
+@mcp.tool()
+def grok_cancel(task_id: str) -> dict[str, Any]:
+    """Request cancellation of a background Grok task.
+
+    Killing `wsl.exe` alone may leave grok running on Linux, so the distro-side
+    process is also signaled by session id.
+
+    Args:
+        task_id: Id returned by `grok_start`.
+    """
+    with _GROK_TASKS_LOCK:
+        task = _GROK_TASKS.get(task_id)
+    if task is None:
+        raise ValueError(f"unknown task: {task_id}")
+    proc: Optional[subprocess.Popen] = None
+    with task._cond:
+        if task.state not in ("done", "failed", "cancelled", "timeout"):
+            task.state = "cancelled"
+            task.finished_at = time.monotonic()
+            proc = task.proc
+            task._cond.notify_all()
+    if proc is not None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    # Killing wsl.exe can leave the Linux-side grok running; stop it by session id.
+    try:
+        subprocess.run(
+            ["wsl.exe", "-d", _wsl_distro(), "--", "pkill", "-f", "--", task.session_id],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except Exception:
+        pass
+    return _task_status_dict(task)
 
 
 @mcp.tool()
@@ -521,7 +956,7 @@ def grok_ask(
     Args:
         prompt: The question or task for Grok.
         workspace: Working directory for Grok. Defaults to this server's cwd.
-        timeout_s: Maximum seconds to wait. Default 300, capped at 600.
+        timeout_s: Maximum seconds to wait. Default 300, capped at 1800.
         model: Optional Grok model id passed to `--model`.
         session_id: Optional UUID for a new named headless session.
         max_turns: Optional limit for agent turns.
@@ -609,7 +1044,7 @@ def grok_code_review(
         question: Review focus.
         primary_analysis: Optional CodeHelper/manual findings to challenge.
         workspace: Working directory for Grok. Defaults to this server's cwd.
-        timeout_s: Maximum seconds to wait. Default 300, capped at 600.
+        timeout_s: Maximum seconds to wait. Default 300, capped at 1800.
         model: Optional Grok model id passed to `--model`.
         max_findings: Maximum findings to request. Must be 1-10.
         reasoning_effort: Optional reasoning effort string passed through.
@@ -698,7 +1133,7 @@ def grok_version() -> str:
 
 def main() -> None:
     _configure_logging()
-    mcp.run()
+    mcp.run(show_banner=False)
 
 
 if __name__ == "__main__":
